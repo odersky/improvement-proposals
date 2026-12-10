@@ -49,7 +49,7 @@ explains the details and proposes to add this new type constructor to the Scala 
 
 Ideally, the construct to express optional values should combine the best aspects of `Option` and union types. Like union types, it should require no ceremonial wrapping in `Some` if the intent is clear, which helps both readability and performance. But like `Option`, it should be parametric. And as an extra bonus, it should provide an easy way to upgrade from legacy code using nulls.
 
-We can achieve this by designing a new type with carefully crafted semantics and subtyping and typing rules. The proposed notation for the new type is `T?` (pronounced _maybe T_).
+We can achieve this by designing a new type with carefully crafted semantics and typing rules. The proposed notation for the new type is `T?` (pronounced _maybe T_).
 
 `T?` is used in C#, Kotlin, and other languages to mean essentially `T | Null`. The type proposed here has a crucial difference that makes it parametric: internally, the maybe type `T?` can be seen as a union of _three_ possible types, `T`, `Null`, and `Valid`. Even though the actual implementation is different (see below), we can think of it for now
 like this:
@@ -67,7 +67,7 @@ like this:
   Valid(Valid(null))    Some(Some(None))
   ...
 ```
-In fact, `Valid` can only wrap elements that are either `null` or other `Valid` instances. But this is not enforced in its type signature, since `Valid` is hidden from user programs anyway. In place of `Valid`, there is a public-facing `Ok` data constructor in the `scala.util` package that evaluates as follows:
+In fact, `Valid` can only wrap elements that are either `null` or other `Valid` instances. But this is not enforced in its type signature, since `Valid` is hidden from user programs anyway. In place of `Valid`, there is a public-facing `Ok` data constructor in the `scala` package that evaluates as follows:
 ```scala
   Ok(x)     --->     Valid(x)   if x == null or x is a Valid instance
             --->     x          otherwise
@@ -82,16 +82,22 @@ To take a maybe type apart, one can use a pattern match, just like for `Option`.
 ```
 That pattern match can be compiled to very efficient code.
 
-The representation of maybe types is very similar to [@sjrd](https://github.com/sjrd)'s [unboxed option type](https://github.com/sjrd/scala-unboxed-option). The main differences are that maybe types identify `null` with `None`, and that they allow automatic widening through the following **subtyping rules**:
+The representation of maybe types is very similar to [@sjrd](https://github.com/sjrd)'s [unboxed option type](https://github.com/sjrd/scala-unboxed-option). The main differences are that maybe types identify `null` with `None`, and that they allow automatic widening through the following **subtyping and adaptation rules**:
 
  - `Null <: T?`, for all types `T`
- - `T <: T?`, for all types `T` that are disjoint from `Null`. The disjointness test is exactly the test used for match type reduction.
- - `T? <: T | Null`, for all types `T` that are disjoint from `Null`.
+ - `T? <: T | Null`, for all types `T` that are disjoint from `Null` and that are not themselves maybe types.
  - The maybe type constructor is covariant: if `T1 <: T2` then `T1? <: T2?`.
+ - An expression of type `T` or `T | Null` is automatically widened to an expected
+   type `T?` if `T` is disjoint from `Null` and is not itself a maybe type. `T` is known to be disjoint from `Null` if it is, for instance, a non-nullable class type, a constant type other than `Null`, or a union or intersection of such types. The widening is part of the implicit conversions defined in Section 6.26 of the language spec, which are tried when adapting a term to an expected type.
 
-Combining these subtyping rules with the rules for union types, we can also derive that `T | Null` is equivalent to `T?` by mutual subtyping if `T` is known to be disjoint from `Null`, i.e. `T | Null <: T? <: T | Null`.
-
-Under explicit nulls, Java types `J` often get mapped to `J | Null`. The equivalence means that we can treat these types as maybe types `J?`, as long as `J` is disjoint from `Null` (which is the most common case by far).
+Since widening is an adaptation of a term to its expected type and not a subtyping rule, it applies only at the top level of an expected type, and only if that type is itself a maybe type. For instance:
+```scala
+  def g(nicknames: List[String?]) = ...
+  val xs: List[String] = ...
+  g(List("a", "b"))  // ok: the elements are widened to String?
+  g(xs)              // error: List[String] is not a subtype of List[String?]
+```
+The same holds for an expected type that is an abstract type with a maybe type as upper bound: a term of type `String` is not widened to a type parameter `U <: String?`.
 
 **Pattern Matching**
 
@@ -143,7 +149,7 @@ To go from values `T` to maybe types `T ? E` and back, we use `Ok` as before. Fo
       log(s)
       0
 ```
-The unary maybe type `T?` is now simply an abbreviation for `T ? Null` where the error component carries no particular information. One tricky aspect is that there are now two ways to signal an error for a maybe type: `null` and `Err(null)`. The two ways must come down to the same representation. So we make sure in the `Err` constructor that `Err(null) = null`, and in the `Err` extractor that a `null` value matches an `Err(null)` pattern.
+The unary maybe type `T?` is now simply an abbreviation for `T ? Null`, where the error component carries no particular information. One tricky aspect is that there are now two ways to signal an error for a maybe type: `null` and `Err(null)`. The two ways must come down to the same representation. So we make sure in the `Err` constructor that `Err(null) = null`, and in the `Err` extractor that a `null` value matches an `Err(null)` pattern.
 
 The mechanics of all this are a straightforward extension of the scheme for maybe types.
 
@@ -156,7 +162,7 @@ Here, `Fail` is the type of invalid (error) values. Like `Valid`, it is an inter
   case class Fail[+E](elem: E)
 ```
 
-The `Err` constructor produces `null` if it is given a null argument.
+The `Err` constructor produces `null` if it is given a `null` argument.
 ```
 Err(x)    --->     null      if x == null
           --->     Fail(x)   otherwise
@@ -169,11 +175,17 @@ The `Ok` constructor is now defined as follows:
             --->    x          otherwise
 ```
 
-The subtyping rules subsume the ones for maybe types. We have additionally:
+The subtyping and adaptation rules subsume the ones for maybe types. We have additionally:
 
- - `Fail[E] <: T ? E`, for all types `T` and `E`.
- - `T <: T ? E`, if `T` is disjoint from both `Null` and `Fail[Any]`.
+ - `Null <: T ? E`, if `Null <: E`.
  - The maybe type constructor is also covariant in its error part: if `E1 <: E2` then `T ? E1 <: T ? E2`.
+ - An expression of type `T` is automatically widened to an expected
+   type `T ? E` if `T` is disjoint from `Null` and is not itself a maybe type.
+ - An expression of type `T | Null` is automatically widened to an expected type `T ? E`
+   if in addition `E` admits `Null`. The `null` value then represents `Err(null)`.
+
+In terms of the model above, we also have `Fail[E] <: T ? E`. This is not a rule
+that user programs can observe, since `Fail` is an internal type.
 
 ## Higher-kinded type inference
 
@@ -204,7 +216,7 @@ Arguably, `T ? E` is more efficient and ergonomic than these types. For instance
  - more efficient, because the runtime usually does not wrap either,
  - more intuitive, because result and error parts appear in the natural order.
 
-Another advantage is that `T ? E` is a single type with a large usability spectrum, covering several existing types. So needs to learn error handling patterns only once, and it becomes easier to build re-usable abstractions for error handling (more on that below).
+Another advantage is that `T ? E` is a single type with a large usability spectrum, covering several existing types. So one needs to learn error handling patterns only once, and it becomes easier to build re-usable abstractions for error handling (more on that below).
 
 On the other hand, the existing types won't go away, and current and future code bases will surely continue to use them. So, it's fair to ask whether there is room for another error type to compete with the existing patterns?
 
@@ -336,7 +348,7 @@ There is a [prototype implementation](https://github.com/scala/scala3/pull/26956
     ```scala
     object Maybe {
       extension [A, E](x: A ? E)
-        transparent inline def ? (using maybe.CanErr[E]): A = x match
+        inline def ? (using maybe.CanErr[E]): A = x match
           case Ok(y) => y
           case Err(e) => break(Err(e))
 
@@ -348,7 +360,7 @@ There is a [prototype implementation](https://github.com/scala/scala3/pull/26956
           case Ok(y) => Ok(y)
           case Err(e) => Err(f(e))
 
-        def map[B](f: A => B): A ? E = x match
+        def map[B](f: A => B): B ? E = x match
           case Ok(y) => Ok(f(y))
           case Err(e) => Err(e)
 
@@ -365,6 +377,15 @@ There is a [prototype implementation](https://github.com/scala/scala3/pull/26956
         def toOption: Option[A] = x match
           case Ok(y) => Some(y)
           case Err(_) => None
+    ```
+
+   Since a type `T` is not a subtype of `T ? E`, the companion object also defines `CanEqual`
+   instances that allow comparing values of types `T` and `U ? E` with `==` and `!=`, provided
+   values of types `T` and `U` can be compared:
+
+    ```scala
+      given canEqualMaybeRight[T, U, E](using eq: CanEqual[T, U]): CanEqual[T, U ? E] = CanEqual.derived
+      given canEqualMaybeLeft[T, U, E](using eq: CanEqual[T, U]): CanEqual[T ? E, U] = CanEqual.derived
     ```
 
    The standard library also adds methods that map `Option` and `Either` to the corresponding maybe types.
@@ -385,14 +406,21 @@ There is a [prototype implementation](https://github.com/scala/scala3/pull/26956
       final def toResult: B ? A = this match
         case Right(b) => Ok(b)
         case Left(a) => Err(a)
+    ```
 
  - The parser now understands postfix `?` for both types and terms.
  - The printer prints instances of `Maybe` using the source-level `?` form.
- - TypeComparer handles three new cases
+ - TypeComparer handles two new cases
 
-    - `T <: T?` if `T` is disjoint from `Null` and `Maybe[?, ?]`
-    - `T? <: T | Null` if `T` disjoint from `Null` and `Maybe[?, ?]`
-    - `Null <: T | Null`
+    - `T? <: T | Null` if `T` is disjoint from `Null` and `Maybe[?, ?]`
+    - `Null <: T ? E` if `Null <: E`, in particular `Null <: T?`
+ - Typer widens a term of type `T` or `T | Null` to an expected maybe type `T ? E` when
+   adapting the term to its expected type, following the rules given above. The widening
+   is a cast that keeps the precise type of the term, i.e. the term is cast to `T ? E` where `T`
+   is the term's (possibly singleton) type without `Null`. When inferring the type arguments of a
+   method call with an expected type `T ? E`, the result type of the method is constrained to
+   be a subtype of `T` (or `T | Null`, if `E` admits `Null`) if it cannot be constrained to be a
+   subtype of `T ? E`.
  - TypeErasure erases `T ? E` to the erasure of `T` if the following
    conditions are met:
      - `T` is a reference type disjoint from `Null`
@@ -412,7 +440,9 @@ depends on the SIP for explicit nulls to be accepted.
  - I don't know of any other language that lets one treat `T?` as an instance of a maybe type `T ? E`.
  - The postfix `?` operator for expressions looks like the one in Rust, but is more general. Rust always aborts to the enclosing function. The scheme presented here introduces `maybe` as an abort scope, and therefore allows multiple such scopes per function, as well as aborting from nested closures.
 
-## Alternative
+## Alternatives
+
+### Implicit Conversion for Option
 
 An alternative solution would improve the convenience of `Option` by defining an implicit conversion from `T`  to `Some[T]`. Implicit conversions have downsides which is why we now demand that they only go to `into` targets. For instance, make function `f` from the start of this note more convenient to use by defining:
 ```scala
@@ -438,11 +468,42 @@ The downsides are:
      def h(nickNames: Option[String]*)
      h("a", "b")
      ```
-   By contrast, the solution based on maybe types and subtyping has no problems with these patterns.
- - Implicit conversions are generally more brittle than subtyping for type inference. For instance, they cannot influence common supertypes of unions and they do not compose among themselves.
+   By contrast, maybe types have no problems with these patterns. Widening to a maybe type is
+   tried for every expression with an expected maybe type, including the elements of a list
+   whose element type is inferred from the expected type. So the following works:
+     ```scala
+     def g(nicknames: List[String?])
+     g(List("a", "b"))
 
+     def h(nickNames: (String?)*)
+     h("a", "b")
+     ```
+ - Implicit conversions do not compose among themselves. Widening to a maybe type is also an
+   adaptation rather than a subtyping rule, but it is built into the type checker, and it
+   composes with other conversions. For instance, in
+     ```scala
+     def f(x: Int): Long? = x
+     val b: BigInt? = 1
+     ```
+   `x` is first widened to `Long` and `1` is first converted to `BigInt`, and the results are then widened to maybe types.
+   On the other hand, like implicit conversions, widening does not influence the common
+   supertypes of unions. For instance, if `x: String?` and `y: String`, then
+   `if c then x else y` has type `String? | String`, which is not a subtype of `String?`. If a
+   maybe type is wanted, it has to be given as the expected type, as in
+   `val z: String? = if c then x else y`, so that each branch is widened separately.
 
+### Pure Subtyping Solution
 
-`
+The original proposal used a subtyping rule `T <: T?` instead of an adaptation rule. This is a bit simpler to implement and is more general, but unfortunately it makes nested maybe types equivalent where the should be kept apart. Indeed, with the subtyping rule
+we have `T? <: T? ?` using `T <: T?` by widening and then obtaining the result through covariance of `?`. This is problematic, since `T?` is _not_ disjoint from `Null`, yet it still can be widened to `T? ?`.
 
+I found no good way to tighten the subtyping rules so that they separate `T?` and `T? ?`.
+That's why I switched to the present adaptation-based solution.
 
+### Right-Biasing the Maybe type
+
+It was suggested that we could sidestep the problems with higher-kinded type inference by making the `Maybe` type have the same form as the `Either` type, with the error type
+first, and the result type last. This would apply only to the internal `Maybe` representation, not the surface type. So `T ? E` would expand to `Maybe[E, T]`.
+
+The advantage of this scheme is that it requires no special rules in the type comparer.
+The disadvantage is that it institutionalizes the "unnatural" parameter order also for Maybe types. This could become a problem for language interoperability. Maybe types are so useful that they might well find their ways into other languages, which are not burdened by Scala's historic choice of right-bias. In that case right-bias could become an annoying interoperability hurdle.
